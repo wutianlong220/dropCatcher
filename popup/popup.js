@@ -8,8 +8,17 @@ const MAX_DEPTH = 3;
 const INTERVAL_MIN = 1;
 const INTERVAL_MAX = 30;
 
+const ERROR_MESSAGES = {
+  recaptcha: '谷歌要求验证（reCAPTCHA）。请在浏览器中完成验证后重试。',
+  tab_closed: '采集用的谷歌标签页被关闭。请重新发起采集。',
+  timeout: '谷歌响应超时（10 秒）。可能是网络问题，请重试。',
+  selector_missing: '谷歌页面结构变化。请等待插件更新。',
+  network_error: '网络异常。请检查网络后重试。',
+  sw_sleep: '浏览器优化导致任务中断。请重新发起采集。',
+};
+
 const state = {
-  status: 'IDLE',  // IDLE | RUNNING | DONE | STOPPED | ERROR
+  status: 'IDLE',
   keywords: [],
   mode: 'related',
   intervals: { suggestion: 2, related: 3, paa: 5 },
@@ -31,7 +40,6 @@ function render() {
 function renderIdle() {
   app.innerHTML = `
     <h1>dropCatcher</h1>
-
     <div class="section">
       <label class="section-label">关键词（每行一个）</label>
       <textarea id="keywords" placeholder="seo tools&#10;best running shoes&#10;how to learn piano"></textarea>
@@ -40,16 +48,13 @@ function renderIdle() {
         <button class="btn-link" id="clear-btn">清空</button>
       </div>
     </div>
-
     <div class="section">
       <label class="section-label">采集模式</label>
-      <div class="radio-group" id="mode-group">
+      <div class="radio-group">
         ${MODES.map(m => renderRadioRow(m)).join('')}
       </div>
     </div>
-
     <div id="error-container"></div>
-
     <div class="section">
       <button class="btn-primary" id="start-btn">开始采集</button>
     </div>
@@ -60,14 +65,14 @@ function renderIdle() {
 function renderRadioRow(mode) {
   const checked = state.mode === mode.id ? 'checked' : '';
   const depthField = mode.hasDepth
-    ? `<span class="field">深度 <input type="number" data-mode="${mode.id}" data-field="depth" value="${state.depth}" min="1" max="${MAX_DEPTH}"> </span>`
+    ? `<span class="field">深度 <input type="number" data-field="depth" value="${state.depth}" min="1" max="${MAX_DEPTH}"> </span>`
     : '';
   return `
     <div class="radio-row">
       <input type="radio" name="mode" value="${mode.id}" id="mode-${mode.id}" ${checked}>
       <label for="mode-${mode.id}">${mode.label}</label>
       ${depthField}
-      <span class="field">间隔 <input type="number" data-mode="${mode.id}" data-field="interval" value="${state.intervals[mode.id]}" min="${INTERVAL_MIN}" max="${INTERVAL_MAX}"> 秒</span>
+      <span class="field">间隔 <input type="number" data-field="interval" data-mode="${mode.id}" value="${state.intervals[mode.id]}" min="${INTERVAL_MIN}" max="${INTERVAL_MAX}"> 秒</span>
     </div>
   `;
 }
@@ -98,31 +103,23 @@ function attachIdleHandlers() {
   });
 
   document.querySelectorAll('input[name="mode"]').forEach(r => {
-    r.addEventListener('change', e => {
-      state.mode = e.target.value;
-    });
+    r.addEventListener('change', e => { state.mode = e.target.value; });
   });
 
   document.querySelectorAll('input[data-field="interval"]').forEach(input => {
     input.addEventListener('change', e => {
       const mode = e.target.dataset.mode;
       const val = parseInt(e.target.value, 10);
-      if (val >= INTERVAL_MIN && val <= INTERVAL_MAX) {
-        state.intervals[mode] = val;
-      } else {
-        e.target.value = state.intervals[mode];
-      }
+      if (val >= INTERVAL_MIN && val <= INTERVAL_MAX) state.intervals[mode] = val;
+      else e.target.value = state.intervals[mode];
     });
   });
 
   document.querySelectorAll('input[data-field="depth"]').forEach(input => {
     input.addEventListener('change', e => {
       const val = parseInt(e.target.value, 10);
-      if (val >= 1 && val <= MAX_DEPTH) {
-        state.depth = val;
-      } else {
-        e.target.value = state.depth;
-      }
+      if (val >= 1 && val <= MAX_DEPTH) state.depth = val;
+      else e.target.value = state.depth;
     });
   });
 
@@ -130,14 +127,8 @@ function attachIdleHandlers() {
 }
 
 function handleStart() {
-  const { validateInputs } = window;
-  // 暂未引入 ESM 跨文件共享，先在 popup.js 内联
-  // 见 Task 18 集成时改为从 lib/validate.js 导入
   const cleaned = state.keywords.map(k => k.trim()).filter(k => k.length > 0);
-  if (cleaned.length === 0) {
-    showError('请至少输入一个关键词');
-    return;
-  }
+  if (cleaned.length === 0) { showError('请至少输入一个关键词'); return; }
   for (const [name, val] of Object.entries(state.intervals)) {
     if (!Number.isInteger(val) || val < INTERVAL_MIN || val > INTERVAL_MAX) {
       showError(`${name} 间隔必须是 ${INTERVAL_MIN}-${INTERVAL_MAX} 之间的整数`);
@@ -145,23 +136,145 @@ function handleStart() {
     }
   }
   state.keywords = cleaned;
-  startTask();
+  state.status = 'RUNNING';
+  render();
+
+  const payload = {
+    keywords: state.keywords,
+    mode: state.mode,
+    intervalSec: state.intervals[state.mode],
+    maxDepth: state.mode === 'suggestion' ? state.depth : 1,
+  };
+  chrome.runtime.sendMessage({ type: 'START_TASK', payload });
 }
 
 function showError(msg) {
   document.getElementById('error-container').innerHTML = `<div class="error-msg">${msg}</div>`;
 }
 
-function startTask() {
-  // 占位：Task 18 完整实现
-  state.status = 'RUNNING';
-  render();
+function renderRunning() {
+  app.innerHTML = `
+    <h1>dropCatcher</h1>
+    <div class="section">
+      <div id="progress-info">正在准备...</div>
+    </div>
+    <div class="section">
+      <button class="btn-primary btn-danger" id="stop-btn">停止采集</button>
+    </div>
+  `;
+  document.getElementById('stop-btn').addEventListener('click', () => {
+    chrome.runtime.sendMessage({ type: 'STOP_TASK' });
+  });
 }
 
-// RUNNING / DONE / STOPPED / ERROR 占位
-function renderRunning() { app.innerHTML = '<h1>采集中…</h1>'; }
-function renderDone() { app.innerHTML = '<h1>完成</h1>'; }
-function renderStopped() { app.innerHTML = '<h1>已停止</h1>'; }
-function renderError() { app.innerHTML = '<h1>错误</h1>'; }
+function updateProgress(payload) {
+  if (state.status !== 'RUNNING') return;
+  const info = document.getElementById('progress-info');
+  if (!info) return;
+  if (payload.current === 'depth') {
+    const d = payload.depth;
+    info.textContent = `已访问 ${d.visited} / 队列 ${d.queueSize} · 深度 ${d.currentDepth}/${d.maxDepth} · 当前 ${d.currentKeyword}`;
+  } else {
+    const f = payload.flat;
+    info.textContent = `正在 ${f.index}/${f.total} · 当前 ${f.currentKeyword}`;
+  }
+}
+
+function renderDone() {
+  const total = countItems(state.results);
+  app.innerHTML = `
+    <h1>dropCatcher</h1>
+    <div class="section">
+      <div>✓ 采集完成</div>
+      <div style="margin-top:8px;color:#5f6368">${state.keywords.length} 个关键词，共 ${total} 条${modeLabel(state.mode)}</div>
+    </div>
+    <div class="section">
+      <button class="btn-primary" id="download-btn">下载 CSV</button>
+    </div>
+    <div class="section" style="display:flex;gap:8px">
+      <button class="btn-link" id="reset-btn">重新采集</button>
+    </div>
+  `;
+  document.getElementById('download-btn').addEventListener('click', () => {
+    chrome.runtime.sendMessage({ type: 'DOWNLOAD_CSV' });
+  });
+  document.getElementById('reset-btn').addEventListener('click', () => {
+    state.status = 'IDLE';
+    state.results = [];
+    render();
+  });
+}
+
+function renderStopped() {
+  const total = countItems(state.results);
+  app.innerHTML = `
+    <h1>dropCatcher</h1>
+    <div class="section">
+      <div>⏹ 已停止</div>
+      <div style="margin-top:8px;color:#5f6368">${state.keywords.length} 个关键词，共 ${total} 条${modeLabel(state.mode)}</div>
+    </div>
+    <div class="section">
+      <button class="btn-primary" id="download-btn">下载 CSV</button>
+    </div>
+    <div class="section">
+      <button class="btn-link" id="reset-btn">重新采集</button>
+    </div>
+  `;
+  document.getElementById('download-btn').addEventListener('click', () => {
+    chrome.runtime.sendMessage({ type: 'DOWNLOAD_CSV' });
+  });
+  document.getElementById('reset-btn').addEventListener('click', () => {
+    state.status = 'IDLE';
+    state.results = [];
+    render();
+  });
+}
+
+function renderError() {
+  app.innerHTML = `
+    <h1>dropCatcher</h1>
+    <div class="section">
+      <div style="color:#d93025">✕ 采集中断</div>
+      <div style="margin-top:8px;color:#5f6368">${ERROR_MESSAGES[state.errorReason] || '未知错误'}</div>
+      <div style="margin-top:8px;color:#5f6368;font-size:12px">本次未保留任何结果</div>
+    </div>
+    <div class="section">
+      <button class="btn-primary" id="reset-btn">重新采集</button>
+    </div>
+  `;
+  document.getElementById('reset-btn').addEventListener('click', () => {
+    state.status = 'IDLE';
+    state.errorReason = null;
+    render();
+  });
+}
+
+function countItems(results) {
+  return results.reduce((sum, r) => sum + r.items.length, 0);
+}
+
+function modeLabel(mode) {
+  return { suggestion: '下拉词', related: '相关搜索', paa: 'PAA' }[mode] || '';
+}
+
+// 监听 SW 消息
+chrome.runtime.onMessage.addListener((msg) => {
+  if (msg.type === 'PROGRESS') {
+    updateProgress(msg.payload);
+  } else if (msg.type === 'DONE') {
+    state.status = 'DONE';
+    state.results = msg.payload.results;
+    render();
+  } else if (msg.type === 'STOPPED') {
+    state.status = 'STOPPED';
+    state.results = msg.payload.results;
+    render();
+  } else if (msg.type === 'ERROR') {
+    state.status = 'ERROR';
+    state.errorReason = msg.payload.reason;
+    state.results = [];
+    render();
+  }
+});
 
 render();

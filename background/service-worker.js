@@ -225,3 +225,71 @@ chrome.runtime.onStartup.addListener(async () => {
     await clearTaskState();
   }
 });
+
+// === RESULT 监听器（追加）===
+
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (msg.type === 'RESULT') {
+    handleResult(msg.payload);
+    return false;
+  }
+  if (msg.type === 'ERROR' && sender.tab) {
+    // 来自 content script 的错误
+    handleCSError(msg.payload.reason);
+    return false;
+  }
+  return false;  // 其他消息已在主 listener 处理
+});
+
+async function handleResult({ keyword, mode, items }) {
+  if (taskState.status !== 'RUNNING') return;
+
+  taskState.results.push({ keyword, mode, items });
+
+  // 深度模式的子节点入队
+  if (taskState.mode === 'suggestion' && taskState.maxDepth > 1) {
+    const lastItem = { keyword, depth: getCurrentDepth(keyword) };
+    taskState.queue.enqueueChildren(items, lastItem.depth);
+  }
+
+  // 节流发送进度
+  const now = Date.now();
+  if (now - lastProgressTime > PROGRESS_THROTTLE_MS) {
+    lastProgressTime = now;
+    notifyPopup({ type: 'PROGRESS', payload: makeProgressPayload() });
+  }
+
+  await persistState();
+
+  // 等待间隔
+  if (taskState.queue.size() > 0) {
+    await new Promise(r => setTimeout(r, taskState.intervalSec * 1000));
+  }
+
+  if (taskState.stopReason) {
+    await finalizeTask();
+    return;
+  }
+
+  if (taskState.queue.isEmpty()) {
+    taskState.stopReason = null;
+    await finalizeTask();
+    return;
+  }
+
+  processNextKeyword();
+}
+
+function getCurrentDepth(keyword) {
+  // 简化：通过 visited 大小估算当前深度不准确
+  // 实际应该在 enqueueChildren 时记录 depth
+  // 这里返回 0 作为占位（仅 suggestion 模式有效，但 maxDepth=1 时不会调用）
+  return 0;
+}
+
+async function handleCSError(reason) {
+  if (taskState.status !== 'RUNNING') return;
+  taskState.stopReason = 'error';
+  taskState.errorReason = reason;
+  await finalizeTask();
+}

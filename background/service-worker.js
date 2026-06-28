@@ -60,12 +60,72 @@ async function startTask(payload) {
   startKeepAlive();
 
   // 打开 google.com 标签页
-  const tab = await chrome.tabs.create({ url: 'https://www.google.com/' });
+  const tab = await findOrCreateGoogleTab();
   taskState.tabId = tab.id;
+
+  // 关键：等标签页加载完成，content script（document_idle）才注入完成，
+  // 否则 sendMessage 立刻失败，catch 块误判为 tab_closed。
+  await waitForTabReady(tab.id);
 
   await persistState();
   startProcessingLoop();  // 启动主循环
   notifyPopup({ type: 'PROGRESS', payload: makeProgressPayload() });
+}
+
+// 复用已打开的 google.com 标签页，没有就在后台新建。
+// 关键：active:false 让新标签页不抢焦点，popup 保持打开。
+async function findOrCreateGoogleTab() {
+  try {
+    // 必须只匹配 www.google.com：content_scripts 只在这个域名注入，
+    // 复用 maps.google.com 等其他子域会让 sendMessage 失败。
+    const tabs = await chrome.tabs.query({ url: '*://www.google.com/*' });
+    console.log('[dropCatcher] findOrCreateGoogleTab: existing google tabs =', tabs.length);
+    if (tabs.length > 0) {
+      const reuseTab = tabs[0];
+      console.log('[dropCatcher] reusing tab', reuseTab.id, reuseTab.url);
+      // 关键：扩展安装/更新前已打开的标签页没有 content script。
+      // 强制 reload 一次，确保 content_scripts 注入完成。
+      try {
+        await chrome.tabs.reload(reuseTab.id);
+        await waitForTabReady(reuseTab.id);
+      } catch (e) {
+        console.warn('[dropCatcher] reload reused tab failed:', e.message);
+      }
+      return reuseTab;  // 不激活，popup 保持焦点
+    }
+  } catch (e) {
+    console.warn('[dropCatcher] tabs.query failed:', e.message);
+  }
+  const tab = await chrome.tabs.create({ url: 'https://www.google.com/', active: false });
+  console.log('[dropCatcher] created new tab', tab.id, tab.url);
+  return tab;
+}
+
+function waitForTabReady(tabId) {
+  return new Promise((resolve) => {
+    let done = false;
+    function finish() {
+      if (done) return;
+      done = true;
+      chrome.tabs.onUpdated.removeListener(onUpdated);
+      resolve();
+    }
+    function onUpdated(id, change) {
+      if (id === tabId && change.status === 'complete') finish();
+    }
+
+    // 先检查当前状态（标签页可能已加载完，比如 SW 重启场景）
+    chrome.tabs.get(tabId).then(tab => {
+      if (tab.status === 'complete') { finish(); return; }
+      chrome.tabs.onUpdated.addListener(onUpdated);
+    }).catch(finish);  // 标签页已关闭等异常 → 直接放行（后续会再次校验）
+
+    // 兜底：10 秒超时强制继续，避免页面卡死在加载中
+    setTimeout(() => {
+      console.warn('[dropCatcher] waitForTabReady timeout, forcing start');
+      finish();
+    }, 10000);
+  });
 }
 
 // === 主循环（追加）===
@@ -85,16 +145,21 @@ async function processNextKeyword() {
     return;
   }
 
-  // 标签页存活检查
+  // 标签页存活检查：只校验 tab 存在，不再严格检查 URL。
+// （新标签页在 commit 前 tab.url 可能是 'about:blank'，
+//  Memory Saver 卸载过的标签页 URL 还在但 status='unloaded'，
+//  这些情况下放宽检查，由后续 CRAWL 实际探测目标页面是否可用）
   try {
     const tab = await chrome.tabs.get(taskState.tabId);
-    if (!tab || !tab.url || !tab.url.includes('google.com')) {
+    if (!tab || !tab.id) {
       taskState.stopReason = 'error';
       taskState.errorReason = 'tab_closed';
       await finalizeTask();
       return;
     }
-  } catch {
+    console.log('[dropCatcher] processNextKeyword: tab', tab.id, 'url=', tab.url, 'status=', tab.status);
+  } catch (e) {
+    console.warn('[dropCatcher] processNextKeyword tab check threw:', e.message);
     taskState.stopReason = 'error';
     taskState.errorReason = 'tab_closed';
     await finalizeTask();
@@ -114,6 +179,9 @@ async function processNextKeyword() {
     // 但当前实现是 content script 用 chrome.runtime.sendMessage 上报
     // 这里不等 response，等下方的 message listener 收集 RESULT
   } catch (e) {
+    // 关键诊断日志：sendMessage 失败的原因有很多（content script 未注入、
+    // 标签页被关、tab 进入 discarded 状态等），不打印 e 会导致"标签页被关闭"误判。
+    console.error('[dropCatcher] sendMessage CRAWL failed:', e.message);
     taskState.stopReason = 'error';
     taskState.errorReason = 'tab_closed';
     await finalizeTask();
@@ -171,6 +239,8 @@ async function stopTask() {
 }
 
 async function finalizeTask() {
+  // 幂等：finalizeTask 可能被 stopTask 和 handleCSError 多次调用
+  if (taskState.status !== 'RUNNING') return;
   stopKeepAlive();
   if (taskState.stopReason === 'user') {
     taskState.status = 'STOPPED';
@@ -289,6 +359,8 @@ async function handleResult({ keyword, mode, items }) {
 
 async function handleCSError(reason) {
   if (taskState.status !== 'RUNNING') return;
+  // 防止用户主动停止被 content script 的延迟错误覆盖
+  if (taskState.stopReason === 'user') return;
   taskState.stopReason = 'error';
   taskState.errorReason = reason;
   await finalizeTask();
@@ -308,13 +380,28 @@ async function downloadResultsCSV() {
   // 此处用最新 taskState.results
   if (!taskState.results || taskState.results.length === 0) return;
 
-  const csvContent = BOM + toCSV(taskState.results);
-  const filename = generateFilename(taskState.mode);
-  const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8' });
-  const url = URL.createObjectURL(blob);
+  // taskState.results 结构是 { keyword, mode, items[] }，
+  // toCSV 期望扁平行 { keyword, type, value, position }，
+  // 这里把每个 item 展开成一行（position 从 1 开始）。
+  const rows = [];
+  for (const r of taskState.results) {
+    r.items.forEach((item, idx) => {
+      rows.push({
+        keyword: r.keyword,
+        type: r.mode,
+        value: item,
+        position: idx + 1,
+      });
+    });
+  }
 
-  await chrome.downloads.download({ url, filename, saveAs: true });
-  URL.revokeObjectURL(url);
+  const csvContent = BOM + toCSV(rows);
+  const filename = generateFilename(taskState.mode);
+  // 关键：MV3 Service Worker 不支持 URL.createObjectURL 和 Blob URL，
+  // 改用 data: URL，由 chrome.downloads 直接下载。
+  const dataUrl = 'data:text/csv;charset=utf-8,' + encodeURIComponent(csvContent);
+
+  await chrome.downloads.download({ url: dataUrl, filename, saveAs: true });
 }
 
 function generateFilename(mode) {

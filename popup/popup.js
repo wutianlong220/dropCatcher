@@ -15,6 +15,8 @@ const ERROR_MESSAGES = {
   selector_missing: '谷歌页面结构变化。请等待插件更新。',
   network_error: '网络异常。请检查网络后重试。',
   sw_sleep: '浏览器优化导致任务中断。请重新发起采集。',
+  user_stop: '已停止采集。',
+  unknown_mode: '未知采集模式。请报告此问题。',
 };
 
 const state = {
@@ -273,6 +275,16 @@ chrome.runtime.onMessage.addListener((msg) => {
     state.status = 'ERROR';
     state.errorReason = msg.payload.reason;
     state.results = [];
+    render();
+  }
+});
+
+// 打开时从 SW 拉取当前状态（popup 可能因新标签页抢焦点而自动关闭后重开）
+chrome.runtime.sendMessage({ type: 'GET_STATUS' }, (response) => {
+  if (chrome.runtime.lastError) return;
+  if (response && response.status && response.status !== 'IDLE') {
+    state.status = response.status;
+    state.results = response.results || [];
     render();
   }
 });

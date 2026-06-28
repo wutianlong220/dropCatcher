@@ -63,7 +63,67 @@ async function startTask(payload) {
   taskState.tabId = tab.id;
 
   await persistState();
+  startProcessingLoop();  // 启动主循环
   notifyPopup({ type: 'PROGRESS', payload: makeProgressPayload() });
+}
+
+// === 主循环（追加）===
+
+let lastProgressTime = 0;
+const PROGRESS_THROTTLE_MS = 1000;
+
+async function processNextKeyword() {
+  if (!taskState.queue || taskState.queue.isEmpty()) {
+    taskState.stopReason = taskState.stopReason || null;
+    await finalizeTask();
+    return;
+  }
+
+  if (taskState.stopReason) {
+    await finalizeTask();
+    return;
+  }
+
+  // 标签页存活检查
+  try {
+    const tab = await chrome.tabs.get(taskState.tabId);
+    if (!tab || !tab.url || !tab.url.includes('google.com')) {
+      taskState.stopReason = 'error';
+      taskState.errorReason = 'tab_closed';
+      await finalizeTask();
+      return;
+    }
+  } catch {
+    taskState.stopReason = 'error';
+    taskState.errorReason = 'tab_closed';
+    await finalizeTask();
+    return;
+  }
+
+  const item = taskState.queue.shift();
+
+  try {
+    const response = await chrome.tabs.sendMessage(taskState.tabId, {
+      type: 'CRAWL',
+      payload: { keyword: item.keyword, mode: taskState.mode },
+    });
+
+    // tabs.sendMessage 实际由 content script 的 onMessage 通过 sendResponse 返回
+    // 但当前实现是 content script 用 chrome.runtime.sendMessage 上报
+    // 这里不等 response，等下方的 message listener 收集 RESULT
+  } catch (e) {
+    taskState.stopReason = 'error';
+    taskState.errorReason = 'tab_closed';
+    await finalizeTask();
+    return;
+  }
+
+  // 等待结果由 RESULT 监听器处理（见 Task 14）
+}
+
+function startProcessingLoop() {
+  // 主循环由 RESULT/ERROR 监听器推进
+  processNextKeyword();
 }
 
 function makeProgressPayload() {

@@ -24,8 +24,8 @@ describe('TaskQueue', () => {
 
   it('enqueues children with depth+1', () => {
     queue.init(['a']);
-    queue.shift();  // process 'a'
-    queue.enqueueChildren(['a1', 'a2']);
+    const a = queue.shift();  // process 'a'
+    queue.enqueueChildren(['a1', 'a2'], a.depth);
     const next = queue.shift();
     expect(next.keyword).toBe('a1');
     expect(next.depth).toBe(1);
@@ -48,7 +48,9 @@ describe('TaskQueue', () => {
 
   it('deduplicates against initial seeds', () => {
     queue.init(['seo', 'tools']);
-    queue.enqueueChildren(['SEO', 'new']);  // depth 0 children
-    expect(queue.size()).toBe(2);  // 'SEO' deduped, 'new' added
+    queue.enqueueChildren(['SEO', 'new'], 0);  // depth 0 children
+    // 'SEO' deduped (normalizes to 'seo' which is in visited), 'new' added
+    // size: 2 seeds + 1 new = 3
+    expect(queue.size()).toBe(3);
   });
 });

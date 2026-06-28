@@ -12,6 +12,7 @@ let taskState = {
   intervalSec: 2,
   mode: 'suggestion',
   maxDepth: 3,
+  lastProcessedDepth: 0,
 };
 
 let keepAliveTimer = null;
@@ -101,6 +102,7 @@ async function processNextKeyword() {
   }
 
   const item = taskState.queue.shift();
+  taskState.lastProcessedDepth = item.depth;  // 记录刚处理的 item 的 depth
 
   try {
     const response = await chrome.tabs.sendMessage(taskState.tabId, {
@@ -244,12 +246,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 async function handleResult({ keyword, mode, items }) {
   if (taskState.status !== 'RUNNING') return;
 
+  // 找到刚处理的 item 的 depth（由 processNextKeyword 在 shift 后记录）
+  const lastItemDepth = taskState.lastProcessedDepth ?? 0;
+
   taskState.results.push({ keyword, mode, items });
 
   // 深度模式的子节点入队
   if (taskState.mode === 'suggestion' && taskState.maxDepth > 1) {
-    const lastItem = { keyword, depth: getCurrentDepth(keyword) };
-    taskState.queue.enqueueChildren(items, lastItem.depth);
+    taskState.queue.enqueueChildren(items, lastItemDepth);
   }
 
   // 节流发送进度
@@ -278,13 +282,6 @@ async function handleResult({ keyword, mode, items }) {
   }
 
   processNextKeyword();
-}
-
-function getCurrentDepth(keyword) {
-  // 简化：通过 visited 大小估算当前深度不准确
-  // 实际应该在 enqueueChildren 时记录 depth
-  // 这里返回 0 作为占位（仅 suggestion 模式有效，但 maxDepth=1 时不会调用）
-  return 0;
 }
 
 async function handleCSError(reason) {

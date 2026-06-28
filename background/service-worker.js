@@ -210,6 +210,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     case 'GET_STATUS':
       sendResponse({ status: taskState.status, results: taskState.results });
       break;
+    case 'DOWNLOAD_CSV':
+      downloadResultsCSV();
+      break;
   }
   return true;
 });
@@ -289,4 +292,38 @@ async function handleCSError(reason) {
   taskState.stopReason = 'error';
   taskState.errorReason = reason;
   await finalizeTask();
+}
+
+// === CSV 下载（追加）===
+
+async function downloadResultsCSV() {
+  // 从 popup 获取结果（通过 GET_STATUS）
+  // 简化：让 popup 把结果传过来
+  // 但更简洁的做法是 SW 维护 results，popup 调用 GET_STATUS
+  // 这里通过向 popup 发送请求来获取
+  // 实际实现中，我们假设 popup 在点击下载时把 results 通过消息传过来
+
+  // 简化方案：要求 popup 在 DOWNLOAD_CSV 时附带 results
+  // 或：SW 自行保存最近 results
+  // 此处用最新 taskState.results
+  if (!taskState.results || taskState.results.length === 0) return;
+
+  const csvContent = BOM + toCSV(taskState.results);
+  const filename = generateFilename(taskState.mode);
+  const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+
+  await chrome.downloads.download({ url, filename, saveAs: true });
+  URL.revokeObjectURL(url);
+}
+
+function generateFilename(mode) {
+  const now = new Date();
+  const yyyy = now.getFullYear();
+  const mm = String(now.getMonth() + 1).padStart(2, '0');
+  const dd = String(now.getDate()).padStart(2, '0');
+  const hh = String(now.getHours()).padStart(2, '0');
+  const mi = String(now.getMinutes()).padStart(2, '0');
+  const ss = String(now.getSeconds()).padStart(2, '0');
+  return `dropcatcher_${mode}_${yyyy}${mm}${dd}_${hh}${mi}${ss}.csv`;
 }

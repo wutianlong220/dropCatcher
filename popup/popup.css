@@ -1,0 +1,147 @@
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  width: 380px;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  font-size: 13px;
+  color: #202124;
+  background: #fff;
+}
+
+#app {
+  padding: 16px;
+}
+
+h1 {
+  font-size: 16px;
+  font-weight: 500;
+  margin-bottom: 16px;
+}
+
+.section {
+  margin-bottom: 16px;
+}
+
+.section-label {
+  display: block;
+  font-size: 12px;
+  color: #5f6368;
+  margin-bottom: 6px;
+}
+
+textarea {
+  width: 100%;
+  min-height: 80px;
+  padding: 8px;
+  border: 1px solid #dadce0;
+  border-radius: 4px;
+  font-size: 13px;
+  font-family: inherit;
+  resize: vertical;
+}
+
+textarea:focus {
+  outline: none;
+  border-color: #1a73e8;
+}
+
+.keyword-meta {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 11px;
+  color: #5f6368;
+  margin-top: 4px;
+}
+
+.btn-link {
+  background: none;
+  border: none;
+  color: #1a73e8;
+  cursor: pointer;
+  font-size: 11px;
+  padding: 0;
+}
+
+.btn-link:hover {
+  text-decoration: underline;
+}
+
+.radio-group {
+  border: 1px solid #dadce0;
+  border-radius: 4px;
+  padding: 4px 0;
+}
+
+.radio-row {
+  display: flex;
+  align-items: center;
+  padding: 6px 12px;
+  gap: 8px;
+}
+
+.radio-row input[type="radio"] {
+  margin: 0;
+}
+
+.radio-row label {
+  flex: 1;
+  cursor: pointer;
+}
+
+.radio-row .field {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: #5f6368;
+}
+
+.radio-row .field input[type="number"] {
+  width: 40px;
+  padding: 2px 4px;
+  border: 1px solid #dadce0;
+  border-radius: 3px;
+  font-size: 12px;
+  text-align: center;
+}
+
+.btn-primary {
+  width: 100%;
+  padding: 10px;
+  background: #1a73e8;
+  color: #fff;
+  border: none;
+  border-radius: 4px;
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.btn-primary:hover {
+  background: #1765cc;
+}
+
+.btn-primary:disabled {
+  background: #dadce0;
+  color: #5f6368;
+  cursor: not-allowed;
+}
+
+.btn-danger {
+  background: #d93025;
+}
+
+.btn-danger:hover {
+  background: #b3261e;
+}
+
+.error-msg {
+  color: #d93025;
+  font-size: 12px;
+  margin-top: 4px;
+}

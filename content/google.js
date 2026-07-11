@@ -68,31 +68,48 @@ function getSuggestionContainer(box) {
   return listId ? document.getElementById(listId) : null;
 }
 
+function isHistoricalOption(optionEl) {
+  // 历史搜索 option 内部含"从搜索记录中删除"按钮（aria-label 含"删除"/"remove"），
+  // 真实建议 option 没有此按钮。用 aria-label 锚点最稳：
+  // 它是无障碍语义文案，谷歌不会随便改；中英文界面都覆盖。
+  const btns = optionEl.querySelectorAll('[aria-label]');
+  for (const btn of btns) {
+    const label = (btn.getAttribute('aria-label') || '').toLowerCase();
+    if (label.includes('删除') || label.includes('remove')) return true;
+  }
+  return false;
+}
+
+function getRealSuggestionItems(container) {
+  if (!container) return [];
+  return Array.from(container.querySelectorAll(SUGGESTION_OPTION_SELECTOR))
+    .filter(el => !isHistoricalOption(el));
+}
+
 async function waitForSuggestions(box, timeoutMs = 5000) {
   const start = Date.now();
 
-  // 阶段 1：等下拉框变空（最多 500ms），确认上一次的残留建议已消失。
-  // 如果一直非空（blur 没生效），跳过此阶段，进入阶段 2 兜底。
+  // 阶段 1：等"真实建议"option 消失（最多 500ms），确认上一次关键词的残留已清除。
+  // 关键：只看真实建议（无删除按钮），忽略历史搜索 option。
+  // 否则 focus 触发的"历史搜索兜底显示"会让阶段 1 误判为"还有残留"而卡住。
   while (Date.now() - start < 500) {
     if (stopRequested) return [];
     if (isCaptchaPresent()) throw new Error('recaptcha');
     const container = getSuggestionContainer(box);
-    const items = container ? container.querySelectorAll(SUGGESTION_OPTION_SELECTOR) : [];
-    if (items.length === 0) break;
+    if (getRealSuggestionItems(container).length === 0) break;
     await new Promise(r => setTimeout(r, 50));
   }
 
-  // 阶段 2：等下拉框出现新的 option（这时一定是新 keyword 触发的建议，
-  // 不可能是残留或"空输入→历史搜索"）。
+  // 阶段 2：等"真实建议"option 出现。
+  // 关键修复：原逻辑看到任意 option 就返回，会误读 focus 触发的"历史搜索兜底"。
+  // 现在只看真实建议 option（过滤掉带删除按钮的历史搜索）。
   while (Date.now() - start < timeoutMs) {
     if (stopRequested) return [];
     if (isCaptchaPresent()) throw new Error('recaptcha');
     const container = getSuggestionContainer(box);
-    if (container) {
-      const items = container.querySelectorAll(SUGGESTION_OPTION_SELECTOR);
-      if (items.length > 0) {
-        return Array.from(items).map(el => el.textContent.trim()).filter(Boolean);
-      }
+    const realItems = getRealSuggestionItems(container);
+    if (realItems.length > 0) {
+      return realItems.map(el => el.textContent.trim()).filter(Boolean);
     }
     await new Promise(r => setTimeout(r, 100));
   }

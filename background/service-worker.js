@@ -1,7 +1,7 @@
 import { saveTaskState, loadTaskState, clearTaskState } from '../lib/storage.js';
 import { TaskQueue } from '../lib/queue.js';
 import { normalize } from '../lib/normalize.js';
-import { toCSV, BOM } from '../lib/csv.js';   // Task 17 使用，提前 import
+import { fetchSuggestions } from '../lib/suggest-api.js';  // suggestion 模式走官方 API（治本）
 
 let taskState = {
   status: 'IDLE',
@@ -59,13 +59,17 @@ async function startTask(payload) {
   taskState.queue.init(payload.keywords);
   startKeepAlive();
 
-  // 打开 google.com 标签页
-  const tab = await findOrCreateGoogleTab();
-  taskState.tabId = tab.id;
+  // suggestion 模式走官方 API（Service Worker 直接 fetch），不需要 google 标签页；
+  // related / paa 模式仍依赖注入在 google.com 上的 content script，需要打开标签页。
+  if (taskState.mode !== 'suggestion') {
+    // 打开 google.com 标签页
+    const tab = await findOrCreateGoogleTab();
+    taskState.tabId = tab.id;
 
-  // 关键：等标签页加载完成，content script（document_idle）才注入完成，
-  // 否则 sendMessage 立刻失败，catch 块误判为 tab_closed。
-  await waitForTabReady(tab.id);
+    // 关键：等标签页加载完成，content script（document_idle）才注入完成，
+    // 否则 sendMessage 立刻失败，catch 块误判为 tab_closed。
+    await waitForTabReady(tab.id);
+  }
 
   await persistState();
   startProcessingLoop();  // 启动主循环
@@ -145,30 +149,50 @@ async function processNextKeyword() {
     return;
   }
 
-  // 标签页存活检查：只校验 tab 存在，不再严格检查 URL。
-// （新标签页在 commit 前 tab.url 可能是 'about:blank'，
-//  Memory Saver 卸载过的标签页 URL 还在但 status='unloaded'，
-//  这些情况下放宽检查，由后续 CRAWL 实际探测目标页面是否可用）
-  try {
-    const tab = await chrome.tabs.get(taskState.tabId);
-    if (!tab || !tab.id) {
+  // suggestion 模式走官方 API，无标签页，跳过存活检查。
+  // 其它模式依赖注入在 google.com 的 content script，需校验标签页存在。
+  if (taskState.mode !== 'suggestion') {
+    // 标签页存活检查：只校验 tab 存在，不再严格检查 URL。
+    // （新标签页在 commit 前 tab.url 可能是 'about:blank'，
+    //  Memory Saver 卸载过的标签页 URL 还在但 status='unloaded'，
+    //  这些情况下放宽检查，由后续 CRAWL 实际探测目标页面是否可用）
+    try {
+      const tab = await chrome.tabs.get(taskState.tabId);
+      if (!tab || !tab.id) {
+        taskState.stopReason = 'error';
+        taskState.errorReason = 'tab_closed';
+        await finalizeTask();
+        return;
+      }
+      console.log('[dropCatcher] processNextKeyword: tab', tab.id, 'url=', tab.url, 'status=', tab.status);
+    } catch (e) {
+      console.warn('[dropCatcher] processNextKeyword tab check threw:', e.message);
       taskState.stopReason = 'error';
       taskState.errorReason = 'tab_closed';
       await finalizeTask();
       return;
     }
-    console.log('[dropCatcher] processNextKeyword: tab', tab.id, 'url=', tab.url, 'status=', tab.status);
-  } catch (e) {
-    console.warn('[dropCatcher] processNextKeyword tab check threw:', e.message);
-    taskState.stopReason = 'error';
-    taskState.errorReason = 'tab_closed';
-    await finalizeTask();
-    return;
   }
 
   const item = taskState.queue.shift();
   taskState.lastProcessedDepth = item.depth;  // 记录刚处理的 item 的 depth
 
+  // suggestion 模式：直接调官方 API 取建议，绕过被 AI 混排的下拉框 DOM（治本）。
+  if (taskState.mode === 'suggestion') {
+    try {
+      const items = await fetchSuggestions(item.keyword);
+      // 复用既有结果收集 / 深度入队 / 间隔 / 续跑逻辑
+      await handleResult({ keyword: item.keyword, mode: 'suggestion', items, root: item.root });
+    } catch (e) {
+      console.error('[dropCatcher] suggestion API fetch failed for', item.keyword, ':', e.message);
+      taskState.stopReason = 'error';
+      taskState.errorReason = 'api_fetch_failed';
+      await finalizeTask();
+    }
+    return;
+  }
+
+  // 其它模式（related / paa）：发 CRAWL 给 content script，结果由 RESULT 监听器回传
   try {
     const response = await chrome.tabs.sendMessage(taskState.tabId, {
       type: 'CRAWL',
@@ -253,7 +277,13 @@ async function finalizeTask() {
     taskState.status = 'DONE';
     notifyPopup({ type: 'DONE', payload: { mode: taskState.mode, results: taskState.results } });
   }
-  await clearTaskState();
+  // 修复 Bug1（治本）：DONE / STOPPED 后保留 results 到 storage，
+  // 直到用户主动「下载」或「重新采集」才清。仅 ERROR 按语义丢弃（系统错误不保留数据）。
+  if (taskState.status === 'ERROR') {
+    await clearTaskState();
+  } else {
+    await persistState();
+  }
 }
 
 async function resetTask() {
@@ -264,26 +294,42 @@ async function resetTask() {
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === 'KEEP_ALIVE') return false;
 
-  switch (msg.type) {
-    case 'START_TASK':
-      startTask(msg.payload);
-      break;
-    case 'STOP_TASK':
-      stopTask();
-      break;
-    case 'RESET':
-      resetTask();
-      break;
-    case 'RESET_AND_IDLE':
-      resetTask().then(() => notifyPopup({ type: 'STATE_RESET' }));
-      break;
-    case 'GET_STATUS':
-      sendResponse({ status: taskState.status, results: taskState.results });
-      break;
-    case 'DOWNLOAD_CSV':
-      downloadResultsCSV();
-      break;
-  }
+  (async () => {
+    // 修复 Bug2（治本）：SW 被 Chrome 回收重启后内存归零（status 回到 IDLE 默认值），
+    // 但 storage 里可能仍有「已完成 / 已停止」的 taskState。此时懒恢复，
+    // 使 GET_STATUS 返回正确状态与 results，popup 重开后下载按钮仍在、数据不丢。
+    // 注意：仅恢复终态（DONE/STOPPED）；RUNNING 任务由 onStartup 标记为 ERROR，不恢复。
+    if (taskState.status === 'IDLE') {
+      try {
+        const saved = await loadTaskState();
+        if (saved && (saved.status === 'DONE' || saved.status === 'STOPPED')) {
+          taskState = { ...taskState, ...saved, visited: new Set(saved.visited || []) };
+        }
+      } catch (e) {
+        console.warn('[dropCatcher] lazy restore failed:', e.message);
+      }
+    }
+
+    switch (msg.type) {
+      case 'START_TASK':
+        startTask(msg.payload);
+        break;
+      case 'STOP_TASK':
+        stopTask();
+        break;
+      case 'RESET':
+        resetTask();
+        break;
+      case 'RESET_AND_IDLE':
+        resetTask().then(() => notifyPopup({ type: 'STATE_RESET' }));
+        break;
+      case 'GET_STATUS':
+        sendResponse({ status: taskState.status, results: taskState.results });
+        break;
+    }
+  })();
+
+  // 保持消息通道开启，使上面的异步 IIFE 内 sendResponse(GET_STATUS) 能正确回调。
   return true;
 });
 
@@ -316,17 +362,19 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   return false;  // 其他消息已在主 listener 处理
 });
 
-async function handleResult({ keyword, mode, items }) {
+async function handleResult({ keyword, mode, items, root }) {
   if (taskState.status !== 'RUNNING') return;
 
   // 找到刚处理的 item 的 depth（由 processNextKeyword 在 shift 后记录）
   const lastItemDepth = taskState.lastProcessedDepth ?? 0;
+  // root = 该词溯源到的原始种子词；related/paa 不传 root 时退化为自身 keyword
+  const seed = root ?? keyword;
 
-  taskState.results.push({ keyword, mode, items });
+  taskState.results.push({ keyword, mode, root: seed, items });
 
-  // 深度模式的子节点入队
+  // 深度模式的子节点入队，并把 root 向下传递（保证深层词也能归到最初种子词）
   if (taskState.mode === 'suggestion' && taskState.maxDepth > 1) {
-    taskState.queue.enqueueChildren(items, lastItemDepth);
+    taskState.queue.enqueueChildren(items, lastItemDepth, seed);
   }
 
   // 节流发送进度
@@ -366,51 +414,8 @@ async function handleCSError(reason) {
   await finalizeTask();
 }
 
-// === CSV 下载（追加）===
-
-async function downloadResultsCSV() {
-  // 从 popup 获取结果（通过 GET_STATUS）
-  // 简化：让 popup 把结果传过来
-  // 但更简洁的做法是 SW 维护 results，popup 调用 GET_STATUS
-  // 这里通过向 popup 发送请求来获取
-  // 实际实现中，我们假设 popup 在点击下载时把 results 通过消息传过来
-
-  // 简化方案：要求 popup 在 DOWNLOAD_CSV 时附带 results
-  // 或：SW 自行保存最近 results
-  // 此处用最新 taskState.results
-  if (!taskState.results || taskState.results.length === 0) return;
-
-  // taskState.results 结构是 { keyword, mode, items[] }，
-  // toCSV 期望扁平行 { keyword, type, value, position }，
-  // 这里把每个 item 展开成一行（position 从 1 开始）。
-  const rows = [];
-  for (const r of taskState.results) {
-    r.items.forEach((item, idx) => {
-      rows.push({
-        keyword: r.keyword,
-        type: r.mode,
-        value: item,
-        position: idx + 1,
-      });
-    });
-  }
-
-  const csvContent = BOM + toCSV(rows);
-  const filename = generateFilename(taskState.mode);
-  // 关键：MV3 Service Worker 不支持 URL.createObjectURL 和 Blob URL，
-  // 改用 data: URL，由 chrome.downloads 直接下载。
-  const dataUrl = 'data:text/csv;charset=utf-8,' + encodeURIComponent(csvContent);
-
-  await chrome.downloads.download({ url: dataUrl, filename, saveAs: true });
-}
-
-function generateFilename(mode) {
-  const now = new Date();
-  const yyyy = now.getFullYear();
-  const mm = String(now.getMonth() + 1).padStart(2, '0');
-  const dd = String(now.getDate()).padStart(2, '0');
-  const hh = String(now.getHours()).padStart(2, '0');
-  const mi = String(now.getMinutes()).padStart(2, '0');
-  const ss = String(now.getSeconds()).padStart(2, '0');
-  return `dropcatcher_${mode}_${yyyy}${mm}${dd}_${hh}${mi}${ss}.csv`;
-}
+// === CSV 下载 ===
+// 注意：下载改由 popup 侧完成（popup 是普通扩展页，支持 Blob URL，
+// 可稳定承载大文件；MV3 Service Worker 不支持 Blob URL，旧 data: URL 方案
+// 在大文件下会静默失败）。SW 仅负责持久化 results，popup 通过 GET_STATUS
+// 取回后自行生成并下载 CSV。

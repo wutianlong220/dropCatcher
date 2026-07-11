@@ -1,3 +1,5 @@
+import { toCSV, BOM } from '../lib/csv.js';
+
 const MODES = [
   { id: 'suggestion', label: '仅下拉词', defaultInterval: 2, hasDepth: true },
   { id: 'related', label: '仅相关搜索', defaultInterval: 3, hasDepth: false },
@@ -17,6 +19,7 @@ const ERROR_MESSAGES = {
   sw_sleep: '浏览器优化导致任务中断。请重新发起采集。',
   user_stop: '已停止采集。',
   unknown_mode: '未知采集模式。请报告此问题。',
+  api_fetch_failed: '下拉词接口请求失败。请确认 VPN 已开启并能访问 Google 后重试。',
 };
 
 const state = {
@@ -73,6 +76,7 @@ function renderRadioRow(mode) {
     <div class="radio-row">
       <input type="radio" name="mode" value="${mode.id}" id="mode-${mode.id}" ${checked}>
       <label for="mode-${mode.id}">${mode.label}</label>
+      ${mode.id === 'suggestion' ? '<span class="mode-hint">（需保持 VPN 开启）</span>' : ''}
       ${depthField}
       <span class="field">间隔 <input type="number" data-field="interval" data-mode="${mode.id}" value="${state.intervals[mode.id]}" min="${INTERVAL_MIN}" max="${INTERVAL_MAX}"> 秒</span>
     </div>
@@ -198,11 +202,12 @@ function renderDone() {
     </div>
   `;
   document.getElementById('download-btn').addEventListener('click', () => {
-    chrome.runtime.sendMessage({ type: 'DOWNLOAD_CSV' });
+    downloadCSV();
   });
   document.getElementById('reset-btn').addEventListener('click', () => {
     state.status = 'IDLE';
     state.results = [];
+    chrome.runtime.sendMessage({ type: 'RESET' });  // 同时清 SW 存储，避免重开后误恢复
     render();
   });
 }
@@ -223,11 +228,12 @@ function renderStopped() {
     </div>
   `;
   document.getElementById('download-btn').addEventListener('click', () => {
-    chrome.runtime.sendMessage({ type: 'DOWNLOAD_CSV' });
+    downloadCSV();
   });
   document.getElementById('reset-btn').addEventListener('click', () => {
     state.status = 'IDLE';
     state.results = [];
+    chrome.runtime.sendMessage({ type: 'RESET' });  // 同时清 SW 存储，避免重开后误恢复
     render();
   });
 }
@@ -259,6 +265,39 @@ function modeLabel(mode) {
   return { suggestion: '下拉词', related: '相关搜索', paa: 'PAA' }[mode] || '';
 }
 
+// 将 SW 返回的 results（{ keyword, mode, root, items[] }）展开为扁平行并生成 CSV。
+// 最左列 seed = 该词溯源到的原始种子词，便于按初始种子筛选。
+function buildCSV(results) {
+  const rows = [];
+  for (const r of (results || [])) {
+    (r.items || []).forEach((item, idx) => {
+      rows.push({ seed: r.root, keyword: r.keyword, type: r.mode, value: item, position: idx + 1 });
+    });
+  }
+  return BOM + toCSV(rows);
+}
+
+function generateFilename(mode) {
+  const now = new Date();
+  const p = (n) => String(n).padStart(2, '0');
+  return `dropcatcher_${mode}_${now.getFullYear()}${p(now.getMonth() + 1)}${p(now.getDate())}_${p(now.getHours())}${p(now.getMinutes())}${p(now.getSeconds())}.csv`;
+}
+
+// 修复 Bug3（治本）：下载在 popup 侧用 Blob URL 完成，支持大文件且不会静默失败。
+// （MV3 Service Worker 不支持 Blob URL，旧 data: URL 方案在大文件下会失败。）
+function downloadCSV() {
+  if (!state.results || state.results.length === 0) return;
+  const csv = buildCSV(state.results);
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  chrome.downloads.download({ url, filename: generateFilename(state.mode), saveAs: true })
+    .then(() => setTimeout(() => URL.revokeObjectURL(url), 1000))
+    .catch((e) => {
+      console.error('[dropCatcher] 下载失败：', e);
+      URL.revokeObjectURL(url);
+    });
+}
+
 // 监听 SW 消息
 chrome.runtime.onMessage.addListener((msg) => {
   if (msg.type === 'PROGRESS') {
@@ -266,10 +305,12 @@ chrome.runtime.onMessage.addListener((msg) => {
   } else if (msg.type === 'DONE') {
     state.status = 'DONE';
     state.results = msg.payload.results;
+    state.mode = msg.payload.results?.[0]?.mode || state.mode;  // 跟随数据真实 mode，避免重开后标签/文件名错乱
     render();
   } else if (msg.type === 'STOPPED') {
     state.status = 'STOPPED';
     state.results = msg.payload.results;
+    state.mode = msg.payload.results?.[0]?.mode || state.mode;
     render();
   } else if (msg.type === 'ERROR') {
     state.status = 'ERROR';
@@ -285,6 +326,7 @@ chrome.runtime.sendMessage({ type: 'GET_STATUS' }, (response) => {
   if (response && response.status && response.status !== 'IDLE') {
     state.status = response.status;
     state.results = response.results || [];
+    state.mode = response.results?.[0]?.mode || state.mode;
     render();
   }
 });

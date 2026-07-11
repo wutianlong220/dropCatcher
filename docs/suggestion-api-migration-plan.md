@@ -1,5 +1,16 @@
 # Suggestion 模式迁移到 Google 建议 API 的实施方案
 
+> **实施状态：✅ 已完成（2026-07-11）**
+>
+> 根因（经真机诊断确认）：2026 年谷歌搜索框下拉已由 Chrome 本地 AI 生成，真实建议、个人历史搜索、实体卡片**混排进同一无标记的 `role="option"` 容器**，且不再发 `complete/search` 请求。任何"靠 DOM 标记/输入模拟区分历史"的方案都已失效——这是当初计划里"修复路径不可行"的实证。
+>
+> **实际落地与本文档原计划的差异：**
+> - **端点**：用 `https://www.google.com/complete/search`（而非 `suggestqueries.google.com`）。原因：前者已被 `manifest.json` 现有 `host_permissions`（`*://www.google.com/*`）覆盖，**无需改 manifest**；curl + VPN 验证两者都可达，选前者零 manifest 改动。
+> - **错误码**：用 `api_fetch_failed`（popup 已加对应中文文案："下拉词接口请求失败。请确认 VPN 已开启…"），而非原计划的 `network_error`。
+> - **新增文件**：`lib/suggest-api.js`（fetch + 解析，含 JSON/JSONP 双格式兼容），测试为 `tests/suggest-api.test.js`（6 用例全过）。
+> - **改动面**：`background/service-worker.js`（import + `startTask` 仅 non-suggestion 开标签 + `processNextKeyword` 增加 suggestion→API 分支并守卫标签页检查）、`popup/*`（suggestion 模式加"需 VPN"提示 + 错误文案）。`content/google.js` 的 `crawlSuggestions` 保留但 suggestion 模式不再调用；related/PAA 完全不变。
+> - **网络前置**：中国直连被墙，**必须保持 VPN 开启**（扩展请求走 Chrome 网络栈=走系统/VPN 代理）。原风险表"被墙=高"在用户有 VPN 的前提下已降级为"低"。
+
 ## 背景与问题
 
 ### 当前实现
@@ -183,7 +194,7 @@ npx vitest run
 
 | 风险 | 概率 | 应对 |
 |---|---|---|
-| 本地访问 suggestqueries.google.com 被墙 | 高（中国网络环境） | 第 0 步 curl 验证；不通则方案放弃 |
+| 本地访问 API 被墙 | 低（用户已配 VPN；直连被墙，扩展走 Chrome 网络栈=走 VPN 代理） | 用 `HTTPS_PROXY=http://127.0.0.1:7890 curl 'https://www.google.com/complete/search?client=firefox&q=seo&hl=zh-CN'` 验证；不通则检查 VPN 是否开启 |
 | API 返回词与手动测试不一致（区域差异） | 中 | 默认全球版；如需本地化，加 `&gl=cn&hl=zh-CN` 参数 |
 | API 偶尔返回空数组 | 低 | `fetchSuggestionsFromAPI` 返回 `[]`，由 `handleResult` 正常处理 |
 | host_permissions 修改触发 Chrome 权限警告 | 低 | 用户重新启用扩展时确认权限即可 |

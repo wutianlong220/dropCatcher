@@ -93,6 +93,12 @@ textarea:focus {
   cursor: pointer;
 }
 
+.mode-hint {
+  font-size: 11px;
+  color: #d93025;
+  white-space: nowrap;
+}
+
 .radio-row .field {
   display: flex;
   align-items: center;

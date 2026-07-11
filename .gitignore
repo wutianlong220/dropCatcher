@@ -2,3 +2,8 @@ node_modules/
 .DS_Store
 *.log
 dist/
+
+# local-only: test outputs, diagnostics, project memory
+.workbuddy/
+diagnostics/
+dropcatcher_*.csv

@@ -53,4 +53,26 @@ describe('TaskQueue', () => {
     // size: 2 seeds + 1 new = 3
     expect(queue.size()).toBe(3);
   });
+
+  it('propagates root seed through BFS depth', () => {
+    queue.init(['seo']);
+    expect(queue.peek().root).toBe('seo');  // seed carries itself as root
+    const seo = queue.shift();
+    expect(seo.root).toBe('seo');
+
+    queue.enqueueChildren(['seoul weather', 'seo tools'], seo.depth, seo.root);
+    const child = queue.shift();
+    expect(child.keyword).toBe('seoul weather');
+    expect(child.depth).toBe(1);
+    expect(child.root).toBe('seo');  // root preserved from seed
+
+    // deeper level: grandchild must still trace back to the original seed
+    queue.enqueueChildren(['seoul weather forecast'], child.depth, child.root);
+    // queue now: [seo tools(d1), seoul weather forecast(d2)] — discard seo tools first
+    queue.shift();
+    const grandchild = queue.shift();  // seoul weather forecast
+    expect(grandchild.keyword).toBe('seoul weather forecast');
+    expect(grandchild.depth).toBe(2);
+    expect(grandchild.root).toBe('seo');
+  });
 });
